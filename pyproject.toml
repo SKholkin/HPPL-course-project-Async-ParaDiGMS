@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paraflow"
+version = "0.1.0"
+description = "Modular PyTorch ParaDiGMS samplers on diffusers (MLP, UNet, DiT; 2D toys & images)"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0",
+    "diffusers>=0.25",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.20",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "torchvision>=0.15",
+    "matplotlib>=3.7",
+    "pillow>=9.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
