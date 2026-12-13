@@ -18,7 +18,13 @@ import torch
 from paraflow.data.images import decode_latents, save_image_grid
 from paraflow.models import load_ddpm_unet, load_dit
 from paraflow.noise import sample_trajectory_inputs
-from paraflow.solvers import paradigms_sync_sample, sequential_sample
+from paraflow.solvers import (
+    MPParaDiGMSPool,
+    init_ddpm_unet,
+    init_dit,
+    paradigms_sync_sample,
+    sequential_sample,
+)
 
 
 def pick_device(requested: str) -> torch.device:
@@ -44,6 +50,9 @@ def main() -> None:
     parser.add_argument("--tol", type=float, default=0.1, help="ParaDiGMS tolerance")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--mp-workers", type=int, default=0, help="If >0, also run Track B MP pool with P workers")
+    parser.add_argument("--chunk-size", type=int, default=1, help="Trajectories per MP job")
+    parser.add_argument("--scheduling", type=str, choices=["dynamic", "static"], default="dynamic")
     parser.add_argument("--out-dir", type=str, default="outputs/cifar_check")
     args = parser.parse_args()
 
@@ -104,6 +113,63 @@ def main() -> None:
     combined = torch.cat([imgs_seq, imgs_par], dim=0)
     grid_path = save_image_grid(combined, out_dir / "compare_top_seq_bot_paradigms.png", nrow=args.batch_size)
     print(f"Saved comparison grid to: {grid_path.resolve()}")
+
+    if args.mp_workers > 0:
+        dev_str = str(device)
+        mp_devices = [dev_str] * args.mp_workers
+        if args.arch == "unet":
+            worker_init = init_ddpm_unet
+            init_kwargs = dict(
+                repo_id=args.checkpoint,
+                num_inference_steps=args.steps,
+                use_ddim=args.ddim,
+                eta=args.eta,
+                dtype=dtype,
+            )
+        else:
+            worker_init = init_dit
+            init_kwargs = dict(
+                repo_id=args.checkpoint,
+                class_label=args.class_label,
+                num_inference_steps=args.steps,
+                use_ddim=args.ddim or True,
+                eta=args.eta,
+                dtype=dtype,
+            )
+
+        print(
+            f"Running Track B MP ({args.scheduling}, P={args.mp_workers}, "
+            f"chunk_size={args.chunk_size}, devices={mp_devices})..."
+        )
+        with MPParaDiGMSPool(
+            worker_init,
+            init_kwargs=init_kwargs,
+            devices=mp_devices,
+            dtype=dtype,
+        ) as pool:
+            print(f"  Pool ready in {pool.startup_time_ms:.1f} ms")
+            res_mp = pool.sample(
+                traj_ids,
+                state_shape,
+                base_seed=args.seed,
+                window_size=args.W,
+                tol=args.tol,
+                chunk_size=args.chunk_size,
+                scheduling=args.scheduling,
+            )
+
+        mp_samples = res_mp.samples.to(device=res_seq.samples.device)
+        mse_mp = (mp_samples - res_seq.samples).pow(2).mean().item()
+        print(
+            f"  ParaDiGMS MP: total_passes={res_mp.passes}, NFE={res_mp.nfe}, "
+            f"time={res_mp.wall_time_ms:.1f} ms, per_worker_jobs={res_mp.per_worker_jobs}, "
+            f"imbalance={res_mp.load_imbalance:.2f}x, RMSE vs seq={mse_mp**0.5:.6f}"
+        )
+        imgs_mp = decode_latents(vae, mp_samples) if vae is not None else mp_samples
+        save_image_grid(imgs_mp, out_dir / "paradigms_mp.png", nrow=args.batch_size)
+        combined_3 = torch.cat([imgs_seq, imgs_par, imgs_mp], dim=0)
+        grid_3_path = save_image_grid(combined_3, out_dir / "compare_seq_sync_mp.png", nrow=args.batch_size)
+        print(f"Saved 3-row comparison grid to: {grid_3_path.resolve()}")
 
 
 if __name__ == "__main__":

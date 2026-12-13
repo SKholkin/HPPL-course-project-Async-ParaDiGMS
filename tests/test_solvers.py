@@ -11,7 +11,13 @@ from paraflow.data.toys import LinearDriftModel, make_checkerboard, make_eight_g
 from paraflow.dynamics import DiffusersSchedule, EulerMaruyamaSchedule
 from paraflow.models import DiffusersDiTAdapter, ResidualMLP, TinyDiT, make_tiny_unet
 from paraflow.noise import sample_trajectory_inputs
-from paraflow.solvers import paradigms_sync_sample, sequential_sample
+from paraflow.solvers import (
+    MPParaDiGMSPool,
+    init_pickled_model,
+    paradigms_mp_sample,
+    paradigms_sync_sample,
+    sequential_sample,
+)
 
 
 @pytest.mark.parametrize("clip_sample", [True, False])
@@ -181,3 +187,119 @@ def test_2d_toy_generators() -> None:
         pts = fn(64, seed=0)
         assert pts.shape == (64, 2)
         assert torch.isfinite(pts).all()
+
+
+# ---------------------------------------------------------------------------
+# Track B: Multiprocessing Async ParaDiGMS tests (spawn on CPU)
+# ---------------------------------------------------------------------------
+
+
+def _failing_worker_init(device: torch.device):
+    raise RuntimeError("intentional worker init failure")
+
+
+def test_mp_exactness_tol0() -> None:
+    """With tol=0, multiprocessing ParaDiGMS must match sequential_sample to machine precision."""
+    A = torch.tensor([[-0.5, 0.2], [-0.2, -0.4]], dtype=torch.float64)
+    model = LinearDriftModel(A)
+    schedule = EulerMaruyamaSchedule(num_steps=16, dt=0.05, sigma=0.1, dtype=torch.float64)
+    traj_ids = [0, 1, 2, 3]
+    x0, Z = sample_trajectory_inputs(traj_ids, (2,), schedule, dtype=torch.float64)
+
+    res_seq = sequential_sample(model, schedule, x0, Z)
+    res_mp = paradigms_mp_sample(
+        init_pickled_model,
+        traj_ids,
+        (2,),
+        init_kwargs={"model": model, "schedule": schedule, "dtype": torch.float64},
+        devices=("cpu", "cpu"),
+        dtype=torch.float64,
+        window_size=6,
+        tol=0.0,
+        chunk_size=1,
+        scheduling="dynamic",
+    )
+    assert torch.allclose(res_mp.samples, res_seq.samples, atol=1e-10, rtol=1e-10)
+    assert sum(res_mp.per_worker_jobs) == len(traj_ids)
+    assert len(res_mp.job_events) == len(traj_ids)
+
+
+@pytest.mark.parametrize("num_workers", [1, 2])
+@pytest.mark.parametrize("chunk_size", [1, 2])
+def test_mp_schedule_independence_and_ordering(num_workers: int, chunk_size: int) -> None:
+    """Non-sequential traj_ids must reassemble in exact input order and match B=1 sync."""
+    torch.manual_seed(7)
+    scheduler = DDPMScheduler(num_train_timesteps=12, beta_start=1e-4, beta_end=2e-2)
+    schedule = DiffusersSchedule(scheduler, num_inference_steps=12)
+    model = ResidualMLP(state_dim=2, hidden_dim=32, depth=2, time_dim=16, gain=0.1)
+    model.eval()
+
+    traj_ids = [7, 2, 9, 4, 1]
+    ref_samples = []
+    for tid in traj_ids:
+        x0_i, Z_i = sample_trajectory_inputs([tid], (2,), schedule, base_seed=11)
+        ref_samples.append(paradigms_sync_sample(model, schedule, x0_i, Z_i, window_size=4, tol=0.1).samples[0])
+    ref = torch.stack(ref_samples, dim=0)
+
+    res_mp = paradigms_mp_sample(
+        init_pickled_model,
+        traj_ids,
+        (2,),
+        init_kwargs={"model": model, "schedule": schedule, "dtype": torch.float32},
+        devices=("cpu",) * num_workers,
+        base_seed=11,
+        window_size=4,
+        tol=0.1,
+        chunk_size=chunk_size,
+        scheduling="dynamic",
+    )
+    assert res_mp.samples.shape == ref.shape
+    if chunk_size == 1:
+        assert torch.allclose(res_mp.samples, ref, atol=1e-5, rtol=1e-5)
+    else:
+        # chunk_size=2 shares stride within each pair, so still close to B=1
+        assert torch.allclose(res_mp.samples, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("model_kind", ["mlp", "unet", "dit"])
+def test_mp_dynamic_vs_static_and_mixed_steps(model_kind: str) -> None:
+    """Dynamic and static MP produce identical trajectories, including mixed num_steps."""
+    torch.manual_seed(42)
+    scheduler = DDPMScheduler(num_train_timesteps=20, beta_start=1e-4, beta_end=2e-2)
+    schedule = DiffusersSchedule(scheduler, num_inference_steps=10)
+
+    if model_kind == "mlp":
+        state_shape = (2,)
+        model = ResidualMLP(state_dim=2, hidden_dim=32, depth=2, time_dim=16, gain=0.1)
+    elif model_kind == "unet":
+        state_shape = (3, 16, 16)
+        model = make_tiny_unet(img_size=16, in_channels=3, block_out_channels=(16, 32), gain=0.1)
+    else:
+        state_shape = (3, 16, 16)
+        model = TinyDiT(img_size=16, patch_size=4, in_channels=3, hidden_dim=32, depth=2, num_heads=4, gain=0.1)
+    model.eval()
+
+    traj_ids = [0, 1, 2, 3]
+    mixed_steps = [6, 12, 6, 12]
+
+    with MPParaDiGMSPool(
+        init_pickled_model,
+        init_kwargs={"model": model, "schedule": schedule, "dtype": torch.float32},
+        devices=("cpu", "cpu"),
+    ) as pool:
+        res_dyn = pool.sample(
+            traj_ids, state_shape, window_size=4, tol=0.1, chunk_size=1, scheduling="dynamic", num_steps=mixed_steps
+        )
+        res_sta = pool.sample(
+            traj_ids, state_shape, window_size=4, tol=0.1, chunk_size=1, scheduling="static", num_steps=mixed_steps
+        )
+
+    assert res_dyn.samples.shape == (4, *state_shape)
+    assert torch.allclose(res_dyn.samples, res_sta.samples, atol=1e-5, rtol=1e-5)
+    assert sorted(e["num_steps"] for e in res_dyn.job_events) == [6, 6, 12, 12]
+
+
+def test_mp_worker_error_propagates() -> None:
+    """An exception inside a worker must surface cleanly instead of hanging."""
+    with pytest.raises(RuntimeError, match="intentional worker init failure"):
+        MPParaDiGMSPool(_failing_worker_init, devices=("cpu", "cpu"))
