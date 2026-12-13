@@ -6,7 +6,37 @@ The codebase supports **2D toy datasets (`ResidualMLP`)**, **pretrained image di
 
 ---
 
-## 1. Mathematical Formulation
+## 1. Background
+
+Diffusion models generate data by reversing a gradual noising process over $T$ discrete timesteps (typically $T = 50\text{--}1000$ for DDIM/DDPM). Standard samplers evaluate the neural network $f_\theta(x_k, t_k)$ **strictly sequentially**, making inference latency proportional to $T$ even when modern hardware has spare parallel compute capacity.
+
+**ParaDiGMS** (*Parallel Sampling of Diffusion Models*, Shih et al., NeurIPS 2023) breaks this sequential bottleneck along the **time axis** by applying **sliding-window Picard iteration**: instead of evaluating one timestep at a time, it speculatively evaluates a window of $W$ future timesteps in parallel, integrates their drifts with a prefix sum, accepts all leading timesteps whose Picard update error is below a tolerance `tol`, and slides the window forward. On smooth regions of the trajectory, this reduces the number of sequential model passes by $2.5\times\text{--}4\times+$ while closely reproducing the sequential output.
+
+---
+
+## 2. Problem Statement
+
+While standard synchronous ParaDiGMS parallelizes across timesteps *within* a window, it remains **synchronous across trajectories and workers**, creating three practical bottlenecks in multi-trajectory / serving workloads:
+
+1. **Shared Batch Stride (Straggler Lock-In):** In batched synchronous ParaDiGMS, all $B$ trajectories in a batch share a single window start $a$ and advance by $\min_b s_b$. A single slow or hard trajectory forces every faster trajectory in the batch to stall and waste redundant forward passes.
+2. **Static Partitioning Imbalance:** Naively splitting $N$ trajectories into fixed slices across $P$ workers (Static MP) fails whenever workloads are non-uniform — either due to **external contention / noisy neighbors** slowing down one worker/device, or **heterogeneous requests** (e.g., mixed inference step counts such as $T=10$ vs. $T=30$). Fast workers finish early and sit idle while waiting for the slowest worker.
+3. **Host $\leftrightarrow$ Device Synchronization:** Calling `.item()` on the convergence check every Picard iteration blocks the host CPU thread on the GPU, preventing a single CPU thread from servicing independent streams asynchronously (addressed in Track A) and motivating process-level concurrency (Track B) as a clean, orthogonal baseline.
+
+---
+
+## 3. Motivation
+
+This project investigates **trajectory-level asynchrony** for ParaDiGMS — keeping exact synchronous Picard iteration *inside* each trajectory's time window while decoupling execution *across* trajectories with zero inter-trajectory communication:
+
+- **Eliminate idle tails without altering sampling math:** By placing trajectories in a shared dynamic work queue and seeding per-trajectory noise deterministically from `traj_id`, workers pull jobs greedily as soon as they become free. Fast workers automatically absorb remaining trajectories around slow workers or heavy `T=30` requests, achieving near-ideal load balance (`1.00×`) while preserving exact numerical reproducibility.
+- **Zero-IPC noise design:** Sending pre-sampled `[B, T, C, H, W]` noise tensors across process boundaries would bottleneck IPC. Regenerating `(x0, Z)` locally from `traj_id` reduces queue payloads to tiny integer lists.
+- **Two clean, orthogonal tracks for HPC analysis:**
+  - **Track B (Multiprocessing Async — implemented here):** Persistent `spawn` worker pool with dynamic vs. static scheduling. Works directly on top of `paradigms_sync.py`, delivers immediate multi-core CPU and multi-GPU speedups, and cleanly isolates the value of dynamic load balancing.
+  - **Track A (Single-Process Multi-Stream Async — planned next):** Eliminates `.item()` via GPU-resident window state + CUDA streams sharing **one** copy of model weights in VRAM, directly addressing the $P\times$ VRAM and single-GPU serialization tradeoffs observed in Track B.
+
+---
+
+## 4. Mathematical Formulation
 
 Every diffusion / SDE sampler in `paraflow` is expressed as a discrete-time stochastic recurrence over step indices $k = 0, \dots, T-1$ in incremental form:
 
@@ -24,7 +54,7 @@ $$x_{k+1} = x_k + d_k(x_k, f_\theta(x_k, t_k)) + Z_k, \qquad Z_k \sim \mathcal{N
 
 ---
 
-## 2. Repository Structure
+## 5. Repository Structure
 
 ```text
 hppl-proj/
@@ -62,7 +92,7 @@ hppl-proj/
 
 ---
 
-## 3. Track B Architecture: Static MP vs. Dynamic Async MP
+## 6. Track B Architecture: Static MP vs. Dynamic Async MP
 
 ![Track B Multiprocessing Architecture: Static MP vs. Dynamic Async MP](assets/track_b_architecture.png)
 
@@ -86,7 +116,7 @@ hppl-proj/
 
 ---
 
-## 4. Core Components Summary
+## 7. Core Components Summary
 
 | Module | Purpose |
 |---|---|
@@ -100,15 +130,15 @@ hppl-proj/
 
 ---
 
-## 5. Verification & Experimental Results
+## 8. Verification & Experimental Results
 
-### 5.1 Automated Unit Tests (`pytest -v tests/test_solvers.py`)
+### 8.1 Automated Unit Tests (`pytest -v tests/test_solvers.py`)
 - **23 / 23 tests pass** on macOS CPU (`torch 2.9.0`, 8 cores):
   - `DiffusersSchedule` parity with official `DDPMScheduler.step` & `DDIMScheduler.step` (`< 1e-5`).
   - Exactness (`tol=0.0`) vs. sequential across `LinearDriftModel` (`< 1e-10` fp64), `ResidualMLP`, `UNet2DModel`, and `TinyDiT` (`< 1e-4` fp32).
   - Track B `spawn` multiprocessing: exactness (`tol=0.0`), schedule independence & out-of-order reassembly (`P in {1, 2}`, `chunk_size in {1, 2}`), dynamic vs. static parity with mixed `num_steps` across all 3 backbones, and clean worker exception propagation.
 
-### 5.2 Base ParaDiGMS Validation (Pretrained CIFAR-10 & 2D Toy)
+### 8.2 Base ParaDiGMS Validation (Pretrained CIFAR-10 & 2D Toy)
 - **Pretrained `google/ddpm-cifar10-32` (Apple Silicon MPS):**
   - DDPM (`T=100`, `B=4`, `W=16`, `tol=0.1`): **25 passes vs. 100 sequential (4.00× pass reduction)**, `RMSE = 0.0035`.
   - DDIM (`T=50`, `B=4`, `W=8`, `tol=0.1`): **12 passes vs. 50 sequential (4.17× pass reduction)**, `RMSE = 0.0985`.
@@ -121,7 +151,7 @@ hppl-proj/
 
 ---
 
-### 5.3 Track B Multiprocessing Benchmarks (macOS 8-Core CPU, UNet `32×32`, `P=4`, `N=16`, `W=8`, `tol=0.1`)
+### 8.3 Track B Multiprocessing Benchmarks (macOS 8-Core CPU, UNet `32×32`, `P=4`, `N=16`, `W=8`, `tol=0.1`)
 
 #### Scenario 1 — Artificial Slowdown on Worker 0 (`T=20`)
 Simulates external contention / noisy neighbor slowing Worker 0 by `1×`, `2×`, or `4×`:
@@ -161,7 +191,18 @@ Simulates heterogeneous request workloads where 25% of trajectories require 3× 
 
 ---
 
-## 6. Quickstart & Commands
+## 9. Conclusions
+
+1. **Exact, Modular Base Across Model Families:** Precomputing `diffusers` `DDPMScheduler` / `DDIMScheduler` coefficients into device tensors lets `paraflow` run exact ParaDiGMS across 2D `ResidualMLP`, pretrained `UNet2DModel` (`google/ddpm-cifar10-32`), and `DiT` with `2.5×–4.2×` fewer model passes than sequential sampling and `< 1e-5` scheduler parity.
+2. **Dynamic Async MP Eliminates Straggler & Heterogeneous Bottlenecks:**
+   - Under a `4×` artificial slowdown on one worker (Scenario 1), **Dynamic Async MP achieves a 2.14× speedup over Static MP** (`14.86 s` vs. `31.78 s`) and even beats un-slowed single-process Sync (`19.31 s`), automatically shifting work to `[1, 5, 5, 5]` trajectories with **1.00× load imbalance** (down from `1.89×`).
+   - On mixed inference-step workloads (`4 × T=30` + `12 × T=10`, Scenario 2), **Dynamic Async MP runs 1.31× faster than Static MP and 1.44× faster than Sync** (`10.07 s` vs. `13.22 s` and `14.50 s`), reducing load imbalance from `1.66×` to **1.00×** while maintaining `RMSE = 0.00092`.
+3. **Zero-IPC Noise & Persistent Pool Engineering:** Deterministic per-`traj_id` seeding avoids transferring large noise tensors across processes, and a persistent `spawn` pool with a readiness barrier + NumPy/BytesIO IPC eliminates macOS shared-memory failures and separates startup cost from steady-state makespan.
+4. **Honest Single-GPU Tradeoff (Motivating Track A):** On a single Apple Silicon MPS GPU running a heavy UNet (`google/ddpm-cifar10-32`), 2 separate processes duplicate model memory ($P\times$) and contend on the same GPU. Thus **Track B (Multiprocessing Async)** is the right solution for **multi-core CPU and multi-GPU** scaling, while **Track A (Single-Process Multi-Stream Async)** is the natural next step for sharing **one** copy of model weights on a single CUDA GPU.
+
+---
+
+## 10. Quickstart & Commands
 
 ```bash
 # Install editable package
@@ -183,7 +224,7 @@ python scripts/train_toy.py --dataset swiss_roll --train-steps 1000 --diffusion-
 
 ---
 
-## 7. Next Steps (Planned)
+## 11. Next Steps (Planned)
 
 - **Track A — Single-Process Multi-Stream Async (1 CPU + 1 GPU):**
   - `paradigms_device.py`: GPU-resident window state (`a[b]`, `stride[b]`, `done[b]` via `gather`/`scatter` on padded buffers) to eliminate `.item()` CPU–GPU syncs, with non-blocking `torch.cuda.Event.query()` polling and optional `CUDAGraph` capture.
