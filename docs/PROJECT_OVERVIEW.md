@@ -229,3 +229,67 @@ python scripts/train_toy.py --dataset swiss_roll --train-steps 1000 --diffusion-
 - **Track A — Single-Process Multi-Stream Async (1 CPU + 1 GPU):**
   - `paradigms_device.py`: GPU-resident window state (`a[b]`, `stride[b]`, `done[b]` via `gather`/`scatter` on padded buffers) to eliminate `.item()` CPU–GPU syncs, with non-blocking `torch.cuda.Event.query()` polling and optional `CUDAGraph` capture.
   - `paradigms_streams.py`: `S` independent CUDA streams sharing **one** copy of the model weights in VRAM for direct head-to-head comparison against Track B multiprocessing on a single CUDA GPU.
+
+---
+
+## Appendix
+
+### Appendix A — Implementation Details
+
+#### A.1 Vectorized `DiffusersSchedule` & Shape-Agnostic Solvers
+- **Why precompute schedule tables?** Calling `diffusers.DDPMScheduler.step()` inside a Picard loop runs Python control flow and `.item()` calls on every step. [`DiffusersSchedule`](../src/paraflow/dynamics.py) extracts `alphas_cumprod`, posterior/DDIM coefficients, `noise_std`, and error-normalization `variance` once at initialization into 1D tensors on the target device, enabling vectorized drift computation `drift(x, step_idx, model_out)` over the entire `[B, p, D]` window in one tensor expression.
+- **Shape-agnostic flattening:** Both [`sequential_sample`](../src/paraflow/solvers/sequential.py) and [`paradigms_sync_sample`](../src/paraflow/solvers/paradigms_sync.py) flatten state tensors to `[B, T + 1, flat_dim]` internally and reshape to `[N, *state_shape]` **only** around the `model(x, t)` call. As a result, 2D toys `(2,)`, vector benchmarks `(64,)`, CIFAR-10 images `(3, 32, 32)`, and DiT latents `(4, 32, 32)` share the exact same solver code with zero branching.
+
+#### A.2 Deterministic Seeded Noise & Zero-IPC Design
+- In [`sample_trajectory_inputs`](../src/paraflow/noise.py), each trajectory `tid` instantiates its own CPU `torch.Generator` seeded with `base_seed * 1_000_003 + tid` and draws `(x0_i, eps_i * noise_std)`.
+- In [`MPParaDiGMSPool`](../src/paraflow/solvers/paradigms_mp.py), the main process never sends `x0` or `Z` over IPC queues — it sends only a lightweight dictionary containing `traj_ids: list[int]` (~100 bytes). Each worker regenerates the exact same `(x0, Z)` locally, guaranteeing bit-identical noise regardless of worker count `P`, chunk size, or dynamic completion order.
+
+#### A.3 `spawn` Safety, IPC Serialization & Thread Budgeting
+- **`spawn` vs. `fork`:** Using `multiprocessing.get_context("spawn")` avoids CUDA/MPS driver deadlocks caused by forking after GPU/Metal context initialization.
+- **Avoiding `torch_shm_manager` failures:** Standard `torch.multiprocessing` shares CPU tensors via POSIX shared-memory files (`_share_filename_cpu_`), which can fail under sandboxed macOS environments (`RuntimeError: No such file or directory`) or exhaust file descriptors on long cluster runs. Instead, [`paradigms_mp.py`](../src/paraflow/solvers/paradigms_mp.py) uses standard `multiprocessing`, serializes `init_kwargs` once into `bytes` via `torch.save(..., io.BytesIO())`, and returns completed trajectory arrays as plain NumPy arrays (`samples.cpu().numpy()`).
+- **CPU thread budgeting:** On multi-core CPUs (e.g., 8-core Apple Silicon), spawning `P` processes with default PyTorch threads (`8` each = `8P` threads) causes severe OpenMP contention. Workers on `cpu` automatically set `torch.set_num_threads(max(1, os.cpu_count() // cpu_workers))` and `torch.set_num_interop_threads(1)`.
+- **Readiness barrier & exception safety:** Every worker reports `("ready", worker_id)` after model initialization, and wraps both initialization and job execution in `try/except` blocks that send `("error", worker_id, traceback.format_exc())` to `_result_queue`, ensuring the main process always fails fast and terminates lingering workers cleanly instead of deadlocking.
+
+#### A.4 Queue Control Protocol, Mixed-Step Caching & Gantt Timing
+- **Three-queue protocol:**
+  - `_static_queues[wid]` carries control commands (`"run_dynamic"`, `"shutdown"`) and, in static mode, pre-assigned `("job", payload)` tuples.
+  - `_dynamic_queue` is shared by all workers in dynamic mode: the main process enqueues all `num_jobs` payloads followed by `P` `("round_done",)` sentinels, then sends `("run_dynamic",)` to every worker's control queue. Each worker drains `_dynamic_queue` until it consumes one `"round_done"` sentinel.
+  - `_result_queue` collects `("ok", wid, job_ids, samples_np, passes, nfe, elapsed_ms, start_ms, end_ms, actual_steps, peak_mem)` messages and reassembles them into `out_samples[id_to_pos[tid]]`.
+- **Per-step schedule cache:** `_get_schedule_for_steps(...)` caches `DiffusersSchedule` / `EulerMaruyamaSchedule` instances by `num_steps` inside each worker (`schedule_cache[T]`), so mixed-step jobs (`T=10` and `T=30`) incur zero repeated schedule setup.
+- **Cross-process Gantt timestamps:** `round_t0`, `start_s`, and `end_s` use `time.monotonic()` (a system-wide monotonic clock on macOS/Linux), allowing exact timeline alignment across all `P` worker processes.
+
+---
+
+### Appendix B — Benchmarking Scenarios & Methodology
+
+#### B.1 Three-Mode Comparison Ladder
+All benchmarks in [`scripts/bench_mp.py`](../scripts/bench_mp.py) compare three execution modes on the same model, window size `W`, tolerance `tol`, and seeded `traj_ids`:
+1. **Sync (1 process):** Runs [`paradigms_sync_sample`](../src/paraflow/solvers/paradigms_sync.py) in a single process with batched trajectories (shared minimum stride per batch).
+2. **Static MP (`P` processes, `scheduling="static"`):** Pre-partitions the `N` trajectories contiguously across `P` workers (`divmod(N, P)`). Each worker processes only its assigned slice; fast workers sit idle once their slice finishes.
+3. **Dynamic Async MP (`P` processes, `scheduling="dynamic"`):** Places all `N` trajectories (at `chunk_size=1`) in a single shared queue. Workers pull the next trajectory immediately upon finishing, eliminating idle tails and cross-trajectory stride locks.
+
+#### B.2 Scenario 1 — Artificial Slowdown (`--scenario slowdown`)
+- **Purpose:** Tests resilience to external contention, thermal throttling, or a "noisy neighbor" process slowing down one worker/device while all trajectories have identical step counts (`T=20`).
+- **Mechanism:** Applies `slowdown_multipliers = [sf, 1.0, ..., 1.0]` for `sf in {1.0, 2.0, 4.0}`. After Worker 0 completes a trajectory in `compute_s` seconds, it sleeps `(sf - 1.0) * compute_s`, reproducibly emulating a `2×` or `4×` slower worker without stealing CPU cycles from Workers `1..P-1`.
+- **Expected & Observed Behavior:**
+  - In **Static MP**, makespan scales directly with Worker 0's slowdown (`14.21 s → 19.92 s → 31.78 s`) because Worker 0 must finish all 4 assigned trajectories while Workers 1–3 sit idle.
+  - In **Dynamic Async MP**, Workers 1–3 absorb the extra trajectories (`jobs = [1, 5, 5, 5]` at `4×`), keeping makespan nearly flat (`14.16 s → 15.15 s → 14.86 s`) and load imbalance at `1.00×`.
+
+#### B.3 Scenario 2 — Mixed Inference Steps (`--scenario mixed_steps`)
+- **Purpose:** Models realistic diffusion serving workloads where different requests specify different quality/latency budgets (`T=10` fast drafts vs. `T=30` high-quality samples) on the same model.
+- **Mechanism:** Constructs `num_steps_list = [30] * n_slow + [10] * n_fast` (default `slow_frac = 0.25`, i.e., 4 heavy + 12 fast trajectories arriving as a burst).
+  - **Sync** groups trajectories by step count and runs each group as a single-process batch.
+  - **Static MP** assigns the first contiguous slice (`4 × T=30`) to Worker 0 and `4 × T=10` each to Workers 1–3, creating severe tail imbalance (`1.66×`).
+  - **Dynamic Async MP** immediately distributes one `T=30` trajectory to each worker, followed by three `T=10` trajectories each, achieving `1.00×` load imbalance and `1.31×` / `1.44×` wall-clock speedup over Static MP and Sync.
+
+#### B.4 Timing Protocol, Metrics & JSONL Schema
+- **Warmup & steady-state timing:** Before timing begins, `MPParaDiGMSPool` completes its readiness barrier and runs a 1-trajectory warmup pass so process spawn, checkpoint loading, and lazy kernel initialization do not distort makespan. Startup latency (`startup_time_ms`) is logged separately.
+- **Logged fields (`outputs/bench_mp/results.jsonl`):**
+  - `makespan_ms`: Total wall-clock time from job dispatch to final result reassembly.
+  - `throughput_trajs_per_s`: `num_trajs / (makespan_ms / 1000.0)`.
+  - `load_imbalance`: `max(per_worker_time_ms) / mean(per_worker_time_ms)` (`1.00×` = perfectly balanced).
+  - `per_worker_jobs` & `per_worker_time_ms`: Exact job counts and active compute times per worker.
+  - `total_passes` & `total_nfe`: Aggregate Picard passes and neural function evaluations.
+  - `peak_device_mem_mb`: Peak allocated GPU/MPS memory per worker (`torch.cuda.max_memory_allocated` on CUDA, `torch.mps.current_allocated_memory` on MPS).
+  - `rmse_vs_ref`: Root-mean-square difference vs. the Sync reference samples.
+  - `job_events`: List of `{worker_id, traj_ids, num_steps, start_ms, end_ms, elapsed_ms, passes}` consumed by [`scripts/plot_bench_mp.py`](../scripts/plot_bench_mp.py) to render the Gantt timelines.
